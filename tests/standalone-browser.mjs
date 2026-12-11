@@ -15,6 +15,7 @@ import { verifyPyramidModifiers } from "./pyramid-modifier-browser.mjs";
 import { verifyPyramidAssets } from "./pyramid-assets-browser.mjs";
 import { verifyPyramidNativeCombat } from "./pyramid-native-combat-browser.mjs";
 import { verifyPyramidSkillSafety } from "./pyramid-skill-safety-browser.mjs";
+import { verifyPyramidDashWalls } from "./pyramid-dash-walls-browser.mjs";
 import { verifyPyramidBoundaryResources } from "./pyramid-boundary-resources-browser.mjs";
 import { verifyPyramidStatusPull } from "./pyramid-status-pull-browser.mjs";
 import { verifyPyramidPlayerContinuity } from "./pyramid-player-continuity-browser.mjs";
@@ -391,10 +392,12 @@ try {
 
   report.pyramidPartyFlow=await verifyPyramidPartyFlow(page);
   report.orcVillagePartyFlow=await verifyPyramidPartyFlow(page,"orc_village");
+  report.labyrinthPartyFlow=await verifyPyramidPartyFlow(page,"labyrinth");
   report.pyramidPlayerContinuity=await verifyPyramidPlayerContinuity(page);
   report.pyramidStatusPull=await verifyPyramidStatusPull(page);
   report.pyramidBoundaryResources=await verifyPyramidBoundaryResources(page);
   report.pyramidSkillSafety=await verifyPyramidSkillSafety(page);
+  report.pyramidDashWalls=await verifyPyramidDashWalls(page);
   report.pyramidNativeCombat=await verifyPyramidNativeCombat(page);
   report.pyramidAssets=await verifyPyramidAssets(page);
   report.pyramidModifiers=await verifyPyramidModifiers(page);
@@ -499,8 +502,18 @@ try {
     if(brain.haste!==.6)throw Error('Warlord\'s Roar did not haste Orc Hero');
     const nearest=w.walk.nearestWalkable(boss.x,boss.y);
     if(!Number.isFinite(boss.x)||Math.hypot(nearest[0]-boss.x,nearest[1]-boss.y)>90)throw Error('Orc Hero left the village during his HP phases');
+    // Spiral Pierce has weight 3, so with all ten skills ready and in range the real
+    // brain picks it 3 times out of a total weight of 12, about 25% of the time.
+    const spiral=brain.skills.findIndex(k=>k.name==='Estocada espiral');
+    if(brain.skills[spiral].weight!==3)throw Error('Spiral Pierce is not weighted');
+    const picks=brain.skills.map(()=>0),cast=brain.cast;brain.cast=(game,index)=>{picks[index]++;};
+    boss.x=x+150;boss.y=y;
+    for(let i=0;i<3000;i++){brain.ready.fill(0);brain.gcd=0;boss.busyUntil=0;boss.castLockUntil=0;brain.update(w,.05);}
+    brain.cast=cast;
+    const casts=picks.reduce((a,b)=>a+b,0),spiralShare=+(picks[spiral]/casts).toFixed(3),eligible=picks.filter(n=>n>0).length;
+    if(casts<2500||spiralShare<.22||spiralShare>.33)throw Error('Spiral Pierce weighting is off: '+JSON.stringify({casts,spiralShare,picks}));
     t.close();
-    return {skills:brain.skills.length,hits,phases};
+    return {skills:brain.skills.length,hits,phases,spiralShare,eligible};
   });
   console.log('Orc Hero skills:',JSON.stringify(report.orcHeroSkills));
 
@@ -549,18 +562,20 @@ try {
     if(!lane)throw Error('No open lane for the charge in the labyrinth');
     const along=d=>({x:lane.x+Math.cos(lane.ang)*d,y:lane.y+Math.sin(lane.ang)*d});
     const brain=w.bossBrains.get(bapho),home={x:bapho.x,y:bapho.y};w.bossBrains.delete(bapho);bapho.x=lane.x;bapho.y=lane.y;
-    const hits=[],hurt=w.hurtPlayer;w.hurtPlayer=(amount,source)=>{if(source===bapho)hits.push(w.time);};
+    const hits=[],amounts=[],hurt=w.hurtPlayer;w.hurtPlayer=(amount,source)=>{if(source===bapho){hits.push(w.time);amounts.push(amount);}};
     const playerHome={x:w.player.x,y:w.player.y},park=()=>{w.player.x=lane.x-Math.sin(lane.ang)*600;w.player.y=lane.y+Math.cos(lane.ang)*600;};
     const run=secs=>{for(let i=0;i<secs/.05;i++){w.state='playing';bapho.busyUntil=w.time+60;w.tick(.05);}};
     park();charge.run(w,bapho,{aim:()=>along(reach),rnd:()=>.5});run(1.4);
     const travelled=Math.hypot(bapho.x-lane.x,bapho.y-lane.y);
-    Object.assign(w.player,along(350));run(2);const onTrail=hits.length;
+    Object.assign(w.player,along(350));hits.length=0;amounts.length=0;run(2);const onTrail=hits.length,trailHits=[...amounts];
     park();run(2);hits.length=0;Object.assign(w.player,along(350));run(1);const afterFade=hits.length;
     w.hurtPlayer=hurt;Object.assign(w.player,playerHome);Object.assign(bapho,home);bapho.busyUntil=0;if(brain)w.bossBrains.set(bapho,brain);
     if(travelled<650)throw Error('Baphomet charge travelled only '+Math.round(travelled));
     if(onTrail<3)throw Error('Dark trail hit only '+onTrail+' times in 2 s');
     if(afterFade)throw Error('Dark trail still hurts after it faded');
-    const chargeCheck={travelled:Math.round(travelled),onTrail,afterFade};
+    // Each trail tick deals 1.5x Baphomet's attack.
+    if(trailHits.some(a=>Math.abs(a-bapho.damage*1.5)>1e-6))throw Error('Dark trail ticks are not 1.5x attack: '+trailHits+' vs '+bapho.damage);
+    const chargeCheck={travelled:Math.round(travelled),onTrail,afterFade,trailTick:trailHits[0],attack:bapho.damage};
     // Baphomet's own summon calls up Baphomet Jr. three times as strong as a wave one.
     const children=w.bossBrain(bapho).skills.find(skill=>skill.name==='¡Hijos míos!');
     if(!children)throw Error('Baphomet has no summon skill');
@@ -603,13 +618,16 @@ try {
       const brain=w.bossBrain(boss);w.bossBrains.delete(boss);
       const extra=brain.skills.find(k=>k.name===skill);
       if(!extra)throw Error('Missing stronger-boss skill '+skill);
-      const before=w.hp;
+      const before=w.hp;let lost=0;
       boss.busyUntil=w.time+extra.run(w,boss,{aim:()=>({x,y}),rnd:()=>.25});
-      for(let tick=0;tick<120;tick++){w.state='playing';w.player.x=x;w.player.y=y;w.tick(.05);}
+      // Sum the drops tick by tick: a level-up heal (30% of max HP) can otherwise
+      // cancel a 30%-of-max-HP stronger-boss hit before the end of the window.
+      for(let tick=0;tick<120;tick++){const hp=w.hp;w.state='playing';w.player.x=x;w.player.y=y;w.tick(.05);lost+=Math.max(0,hp-w.hp);}
       const nearest=w.walk.nearestWalkable(boss.x,boss.y);
       if(!Number.isFinite(boss.x)||Math.hypot(nearest[0]-boss.x,nearest[1]-boss.y)>90)throw Error(id+' left the map');
-      if(!(w.hp<before))throw Error(skill+' never hit the player');
-      outcomes.push({stage,id,skill,skills:brain.skills.length,hpLost:+(1-w.hp/before).toFixed(2)});
+      // Only a stronger-boss skill sets this per-boss hit timer, so wave monsters cannot pass for it.
+      if(!(lost>0&&t.getSpecialHitUntil(boss)>0))throw Error(skill+' never hit the player');
+      outcomes.push({stage,id,skill,skills:brain.skills.length,hpLost:+(lost/before).toFixed(2)});
       t.close();
     }
     return outcomes;
