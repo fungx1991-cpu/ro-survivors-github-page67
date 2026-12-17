@@ -337,8 +337,8 @@ export function installGuilds({getClient, getOwner, ready, openAccount, game}) {
       message();
       town?.stop();
       war = openGuildWar({
-        profile:{name:character.name,look:game.appearance(character)}, guild:guild().name,member,
-        native:game.war, emblem,
+        profile:{name:character.name,look:game.war.appearance(character)}, guild:guild().name,member,
+        native:game.war, emblem, current:{talents:character.talents,spec:character.spec},
         ticket:async()=>member===guild()?.member_id && ready() ? rpc("ro_guild_war_pass") : null,
         suspend:()=>dialog.close(),
         resume:()=>{
@@ -361,6 +361,8 @@ export function installGuilds({getClient, getOwner, ready, openAccount, game}) {
     heading.classList.add("guild-heading");
     content.append(heading);
     if (game?.war) {
+      // Warm the dialog modules while the player reads guild info.
+      void import("./standalone-guild-war.js").catch(()=>{});
       const entry=button("公會戰 · 普隆德拉",openWar,true);
       entry.id="guild-war-open";
       heading.after(entry);
